@@ -1,0 +1,96 @@
+name: Notificar PR a Google Chat
+
+on:
+  # pull_request_target: permite acceder al secret también en PRs desde forks.
+  # Es seguro porque este workflow NO hace checkout ni ejecuta código de la PR.
+  pull_request_target:
+    types: [opened, reopened, closed, synchronize, ready_for_review, converted_to_draft, review_requested]
+  pull_request_review:
+    types: [submitted]
+  pull_request_review_comment:
+    types: [created]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    # En issue_comment solo nos interesan comentarios de PRs (no de issues)
+    if: github.event_name != 'issue_comment' || github.event.issue.pull_request
+    steps:
+      - name: Construir y enviar mensaje
+        env:
+          WEBHOOK_URL: ${{ secrets.GCHAT_WEBHOOK_URL }}
+          EVENT_NAME: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          EV="$GITHUB_EVENT_PATH"
+
+          # Datos comunes (PR viene en .pull_request o en .issue según el evento)
+          NUM=$(jq -r '(.pull_request.number // .issue.number)' "$EV")
+          TITLE=$(jq -r '(.pull_request.title // .issue.title)' "$EV")
+          URL=$(jq -r '(.pull_request.html_url // .issue.html_url)' "$EV")
+          ACTOR=$(jq -r '.sender.login' "$EV")
+
+          trunc() { printf '%s' "$1" | cut -c1-500; }
+
+          case "$EVENT_NAME" in
+            pull_request_target)
+              case "$ACTION" in
+                opened)
+                  DESC=$(trunc "$(jq -r '.pull_request.body // ""' "$EV")")
+                  HEAD=$(jq -r '.pull_request.head.ref' "$EV"); BASE=$(jq -r '.pull_request.base.ref' "$EV")
+                  MSG="🆕 *PR abierta* por *$ACTOR*  (\`$HEAD\` → \`$BASE\`)"$'\n'"$DESC" ;;
+                reopened)           MSG="♻️ *PR reabierta* por *$ACTOR*" ;;
+                synchronize)
+                  BEFORE=$(jq -r '.before' "$EV"); AFTER=$(jq -r '.after' "$EV")
+                  MSG="📦 *Nuevos commits* subidos por *$ACTOR*"$'\n'"<https://github.com/$REPO/compare/$BEFORE...$AFTER|Ver cambios>" ;;
+                ready_for_review)   MSG="👀 *Lista para revisión* (por *$ACTOR*)" ;;
+                converted_to_draft) MSG="📝 *Vuelta a borrador* por *$ACTOR*" ;;
+                review_requested)
+                  WHO=$(jq -r '(.requested_reviewer.login // .requested_team.name // "alguien")' "$EV")
+                  MSG="🙋 *$ACTOR* solicitó revisión a *$WHO*" ;;
+                closed)
+                  if [ "$(jq -r '.pull_request.merged' "$EV")" = "true" ]; then
+                    MSG="🎉 *PR mergeada* por *$(jq -r '.pull_request.merged_by.login' "$EV")*"
+                  else
+                    MSG="🚫 *PR cerrada sin merge* por *$ACTOR*"
+                  fi ;;
+                *) exit 0 ;;
+              esac ;;
+            pull_request_review)
+              STATE=$(jq -r '.review.state' "$EV")
+              BODY=$(trunc "$(jq -r '.review.body // ""' "$EV")")
+              RURL=$(jq -r '.review.html_url' "$EV")
+              case "$STATE" in
+                approved)          ICON="✅ *Aprobó*" ;;
+                changes_requested) ICON="❌ *Solicitó cambios*" ;;
+                *)                 ICON="💬 *Revisó (comentó)*" ;;
+              esac
+              MSG="$ICON — *$ACTOR*"$'\n'"$BODY"$'\n'"<$RURL|Ver review>" ;;
+            pull_request_review_comment)
+              BODY=$(trunc "$(jq -r '.comment.body' "$EV")")
+              CURL=$(jq -r '.comment.html_url' "$EV"); FILE=$(jq -r '.comment.path' "$EV")
+              MSG="🔎 *$ACTOR* comentó en código (\`$FILE\`)"$'\n'"$BODY"$'\n'"<$CURL|Ver comentario>" ;;
+            issue_comment)
+              BODY=$(trunc "$(jq -r '.comment.body' "$EV")")
+              CURL=$(jq -r '.comment.html_url' "$EV")
+              MSG="💬 *$ACTOR* comentó"$'\n'"$BODY"$'\n'"<$CURL|Ver comentario>" ;;
+            *) exit 0 ;;
+          esac
+
+          TEXT="*[$REPO] <$URL|#$NUM $TITLE>*"$'\n'"$MSG"
+
+          # Un hilo por PR: threadKey estable
+          PAYLOAD=$(jq -n --arg text "$TEXT" --arg key "$REPO-pr-$NUM" \
+            '{text: $text, thread: {threadKey: $key}}')
+
+          curl --fail-with-body -sS -X POST \
+            -H 'Content-Type: application/json; charset=UTF-8' \
+            -d "$PAYLOAD" \
+            "${WEBHOOK_URL}&messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD"
